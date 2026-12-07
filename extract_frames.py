@@ -5,12 +5,14 @@
 处理成功的视频会被移动到 data/processed/。
 可用 --width / --height 指定输出图片大小（等比缩小，不拉伸、不加黑边、不裁剪）；
 如果需要放大才能达到指定大小，程序在截图前直接终止。
+可用 --rotate-percent 让一定比例的图片随机逆时针旋转 90/180/270 度（在缩放之后进行，旋转后不再缩小）。
 """
 
 from __future__ import annotations
 
 import argparse
 import math
+import random
 import shutil
 import struct
 import sys
@@ -186,10 +188,42 @@ def find_upscale_videos(videos: list[Path], width: int | None, height: int | Non
     return problems
 
 
+# 逆时针旋转角度 -> OpenCV 旋转代码（OpenCV 只提供顺时针/逆时针 90°，所以逆时针 270° 用顺时针 90°）
+CCW_CODES = {
+    90: cv2.ROTATE_90_COUNTERCLOCKWISE,
+    180: cv2.ROTATE_180,
+    270: cv2.ROTATE_90_CLOCKWISE,
+}
+
+
+def rotate_random(paths: list[Path], percent: float) -> int:
+    """从 paths 里随机挑 percent% 的图片，各自随机逆时针转 90/180/270°，直接替换原文件。返回转了几张。
+
+    数量按四舍五入取整（不用 Python 的 round，它对 .5 是取偶数）。写入失败时抛 RuntimeError。
+    """
+    k = min(len(paths), math.floor(len(paths) * percent / 100 + 0.5 + 1e-9))
+    for p in random.sample(paths, k):
+        img = cv2.imread(str(p))
+        if img is None:
+            raise RuntimeError(f"读取图片失败：{p}")
+        img = cv2.rotate(img, CCW_CODES[random.choice(list(CCW_CODES))])
+        if not cv2.imwrite(str(p), img, [cv2.IMWRITE_JPEG_QUALITY, JPG_QUALITY]):
+            raise RuntimeError(f"写入图片失败：{p}")
+    return k
+
+
 def extract_video(
-    video_path: Path, interval: float, start_index: int, width: int | None, height: int | None
-) -> tuple[int, tuple[int, int]]:
-    """抽取单个视频的帧，返回（保存的图片数量，输出尺寸）。失败或被中断时，删除这次已写入的图片。"""
+    video_path: Path,
+    interval: float,
+    start_index: int,
+    width: int | None,
+    height: int | None,
+    rotate_percent: float = 0.0,
+) -> tuple[int, tuple[int, int], int]:
+    """抽取单个视频的帧，返回（保存的图片数量，缩放后的输出尺寸，随机旋转的张数）。
+
+    失败或被中断时，删除这次已写入的图片（包括已经旋转过的）。
+    """
     cap, rotation = open_video(video_path)
     if not cap.isOpened():
         raise RuntimeError("无法打开视频")
@@ -203,6 +237,7 @@ def extract_video(
 
     resizing = width is not None or height is not None
     out_size = None  # 由第一张要保存的帧确定
+    rotated = 0
     written = []
     frame_idx = 0
     next_time = 0.0
@@ -232,6 +267,9 @@ def extract_video(
             frame_idx += 1
         if not written:
             raise RuntimeError("没有读到任何帧")
+        # 数量要等所有帧都截完才知道，所以最后统一挑选并旋转
+        if rotate_percent > 0:
+            rotated = rotate_random(written, rotate_percent)
     except BaseException:
         for p in written:
             p.unlink(missing_ok=True)
@@ -239,7 +277,7 @@ def extract_video(
     finally:
         cap.release()
         print()
-    return len(written), out_size
+    return len(written), out_size, rotated
 
 
 def main() -> None:
@@ -247,6 +285,12 @@ def main() -> None:
     parser.add_argument("--interval", type=float, default=1.0, help="抽帧间隔（秒），默认 1")
     parser.add_argument("--width", type=int, default=None, help="输出图片宽度（像素）；只给一边时另一边按视频比例自动算")
     parser.add_argument("--height", type=int, default=None, help="输出图片高度（像素）；两边都给时在该框内等比缩放")
+    parser.add_argument(
+        "--rotate-percent",
+        type=float,
+        default=0.0,
+        help="随机选取这个百分比（0~100）的图片，各自随机逆时针旋转 90/180/270 度；默认 0（不旋转）",
+    )
     args = parser.parse_args()
 
     if args.interval <= 0:
@@ -255,6 +299,8 @@ def main() -> None:
         sys.exit("错误：--width 必须大于 0")
     if args.height is not None and args.height <= 0:
         sys.exit("错误：--height 必须大于 0")
+    if not 0 <= args.rotate_percent <= 100:  # 写成这样也能挡住 nan
+        sys.exit("错误：--rotate-percent 必须在 0 到 100 之间")
 
     for d in (PENDING_DIR, DONE_DIR, FRAMES_DIR):
         ensure_inside_project(d)  # 先检查再创建，防止通过符号链接写到项目外
@@ -281,13 +327,16 @@ def main() -> None:
     for n, video in enumerate(videos, 1):
         print(f"[{n}/{len(videos)}] {video.name}")
         try:
-            count, (out_w, out_h) = extract_video(video, args.interval, next_index, args.width, args.height)
+            count, (out_w, out_h), rotated = extract_video(
+                video, args.interval, next_index, args.width, args.height, args.rotate_percent
+            )
         except (RuntimeError, cv2.error) as e:
             print(f"  出错：{e}，该视频保留在 unprocessed 文件夹")
             summary.append((video.name, "失败", 0))
             continue
 
-        print(f"  完成：{next_index}.jpg ~ {next_index + count - 1}.jpg，共 {count} 张，尺寸 {out_w}x{out_h}")
+        note = f"，其中 {rotated} 张已随机旋转（转 90°/270° 的图宽高互换）" if rotated else ""
+        print(f"  完成：{next_index}.jpg ~ {next_index + count - 1}.jpg，共 {count} 张，尺寸 {out_w}x{out_h}{note}")
         next_index += count
         try:
             dest = move_to_done(video)
