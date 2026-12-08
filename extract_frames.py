@@ -348,6 +348,7 @@ def main() -> None:
     print("\n===== 汇总 =====")
     for name, status, count in summary:
         print(f"  {status}  {name}  {count} 张")
+    print(f"本次操作一共生成图片：{sum(count for _, _, count in summary)} 张")
     print(f"图片保存在：{FRAMES_DIR}")
 
 
